@@ -24,11 +24,95 @@ from config import (
     SYSTEM_PROMPT,
     TELEGRAM_TOKEN, AUTHORIZED_USERS,
     LLM_MODEL,
+    BOARD_PINS,
 )
 from framework.telegram import tg_get_me, tg_get_updates, tg_send_message
 from framework.skill_registry import SkillRegistry
 from framework.agent_loop import agent_turn
 from framework.heartbeat import Heartbeat
+
+
+# ---------------------------------------------------------------------------
+# Boot display — shows progress on the TFT LCD during startup
+# ---------------------------------------------------------------------------
+
+_VERSION = "v1.0"
+
+def _init_boot_display():
+    """Initialize the LCD and RGB LED for the boot sequence."""
+    from framework.st7796 import ST7796, BLACK, WHITE, CYAN, GRAY, GREEN, rgb565
+    from machine import Pin
+    import neopixel
+
+    lcd = ST7796(rotation=1)  # 480x320 landscape
+    np = neopixel.NeoPixel(Pin(BOARD_PINS["RGB_LED"]), 1)
+
+    # Dim blue pulse while booting
+    np[0] = (0, 0, 20)
+    np.write()
+
+    lcd.fill(BLACK)
+
+    # ── Title: "PICO CLAW" ──
+    title = "PICO CLAW"
+    title_scale = 4  # big — 32px tall
+    title_w = len(title) * 8 * title_scale
+    title_x = (lcd.width - title_w) // 2
+    title_y = 40
+    lcd.text(title, title_x, title_y, fg=CYAN, bg=BLACK, scale=title_scale)
+
+    # ── Subtitle ──
+    sub = "Agentic AI on Raspberry Pi Pico W"
+    sub_scale = 1
+    sub_w = len(sub) * 8 * sub_scale
+    sub_x = (lcd.width - sub_w) // 2
+    sub_y = title_y + (8 * title_scale) + 12
+    lcd.text(sub, sub_x, sub_y, fg=GRAY, bg=BLACK, scale=sub_scale)
+
+    # ── Version tag ──
+    ver = _VERSION
+    ver_scale = 1
+    ver_w = len(ver) * 8 * ver_scale
+    ver_x = (lcd.width - ver_w) // 2
+    ver_y = sub_y + 16
+    lcd.text(ver, ver_x, ver_y, fg=GRAY, bg=BLACK, scale=ver_scale)
+
+    # ── Divider line ──
+    div_y = ver_y + 24
+    lcd.hline(40, div_y, lcd.width - 80, GRAY)
+
+    # Status area starts below divider
+    status_y = div_y + 16
+
+    return lcd, np, status_y
+
+
+def _boot_status(lcd, text, y_offset, color=None):
+    """Draw a status line during boot. Returns the next y offset."""
+    from framework.st7796 import WHITE, GREEN, GRAY, BLACK
+    c = color if color else WHITE
+    scale = 2  # 16px tall
+    lcd.text(text, 40, y_offset, fg=c, bg=BLACK, scale=scale)
+    return y_offset + (8 * scale) + 6  # line height + padding
+
+
+def _boot_ready(lcd, np, y_offset):
+    """Show the final 'ready' state on LCD and set RGB to green."""
+    from framework.st7796 import BLACK, GREEN
+
+    # ── "READY" banner ──
+    y = y_offset + 8
+    lcd.fill_rect(40, y, lcd.width - 80, 36, GREEN)
+    ready_text = "READY"
+    ready_scale = 3
+    ready_w = len(ready_text) * 8 * ready_scale
+    ready_x = (lcd.width - ready_w) // 2
+    ready_y = y + 6
+    lcd.text(ready_text, ready_x, ready_y, fg=BLACK, bg=GREEN, scale=ready_scale)
+
+    # ── Set RGB LED to steady green ──
+    np[0] = (0, 30, 0)
+    np.write()
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +229,7 @@ def handle_message(msg, registry, system_prompt):
 
     if text == "/start":
         return (
-            f"Hi {first_name}! I'm PicoBot on a Raspberry Pi Pico W.\n\n"
+            f"Hi {first_name}! I'm Pico Claw on a Raspberry Pi Pico W.\n\n"
             "I can control LEDs, read sensors, and play sounds.\n"
             "Try:\n"
             "- Turn on the red LED\n"
@@ -160,7 +244,7 @@ def handle_message(msg, registry, system_prompt):
     if text == "/status":
         gc.collect()
         return (
-            f"PicoBot Status\n"
+            f"Pico Claw Status\n"
             f"RAM: {gc.mem_free()} bytes free\n"
             f"Model: {LLM_MODEL}\n"
             f"Skills: {registry.skill_count()}\n"
@@ -186,26 +270,43 @@ def handle_message(msg, registry, system_prompt):
 def main():
     gc.collect()
     print(f"\n{'='*40}")
-    print("  pico-agent v1")
+    print("  Pico Claw " + _VERSION)
     print(f"  Free RAM: {gc.mem_free()} bytes")
     print(f"{'='*40}\n")
 
+    # ── Init boot display ──
+    lcd, np, status_y = _init_boot_display()
+    gc.collect()
+
     if not TELEGRAM_TOKEN:
+        _boot_status(lcd, "ERR: No Telegram token", status_y, color=b'\xF8\x00')  # red
         print("[ERROR] Set TELEGRAM_TOKEN in config.py")
         return
 
+    # ── WiFi ──
+    status_y = _boot_status(lcd, "Connecting WiFi...", status_y)
     if not ensure_wifi():
+        from framework.st7796 import RED
+        _boot_status(lcd, "ERR: WiFi failed", status_y, color=RED)
         print("[ERROR] WiFi failed")
         return
+    wlan = network.WLAN(network.STA_IF)
+    ip = wlan.ifconfig()[0]
+    from framework.st7796 import GREEN
+    status_y = _boot_status(lcd, f"WiFi OK  {ip}", status_y, color=GREEN)
+    gc.collect()
 
-    # Init skill registry
+    # ── Skills ──
+    status_y = _boot_status(lcd, "Loading skills...", status_y)
     print("[init] loading skills...")
     registry = build_registry()
     system_prompt = build_system_prompt(registry)
-    print(f"[init] {registry.skill_count()} skills loaded")
+    n_skills = registry.skill_count()
+    print(f"[init] {n_skills} skills loaded")
+    status_y = _boot_status(lcd, f"{n_skills} skills loaded", status_y, color=GREEN)
     gc.collect()
 
-    # Init heartbeat
+    # ── Heartbeat ──
     admin_id = AUTHORIZED_USERS[0] if AUTHORIZED_USERS else None
 
     def send_alert(text):
@@ -218,25 +319,39 @@ def main():
     print(f"[init] {hb.check_count()} heartbeat checks registered")
     gc.collect()
 
-    # Validate bot
+    # ── Validate bot ──
+    status_y = _boot_status(lcd, "Connecting Telegram...", status_y)
     bot = tg_get_me(TELEGRAM_TOKEN)
     bot_name = bot.get("username", "?")
     print(f"[bot] @{bot_name} online")
+    status_y = _boot_status(lcd, "Telegram OK", status_y, color=GREEN)
 
-    # Notify admin
+    # ── Notify admin (best-effort — TLS can timeout on fresh WiFi) ──
     if admin_id:
         gc.collect()
-        tg_send_message(
-            TELEGRAM_TOKEN, admin_id,
-            f"PicoBot online\n"
-            f"Skills: {registry.skill_count()} | "
-            f"RAM: {gc.mem_free()}B | "
-            f"Heartbeat: {hb.check_count()} checks"
-        )
+        for _attempt in range(2):
+            try:
+                tg_send_message(
+                    TELEGRAM_TOKEN, admin_id,
+                    f"Pico Claw online\n"
+                    f"Skills: {registry.skill_count()} | "
+                    f"RAM: {gc.mem_free()}B | "
+                    f"Heartbeat: {hb.check_count()} checks"
+                )
+                break
+            except OSError as e:
+                print(f"[boot] admin notify attempt {_attempt+1} failed: {e}")
+                time.sleep(2)
+            except Exception as e:
+                print(f"[boot] admin notify failed: {e}")
+                break
 
     gc.collect()
     print(f"[mem] ready: {gc.mem_free()} bytes free")
     print(f"[bot] listening...\n")
+
+    # ── Boot complete — show READY ──
+    _boot_ready(lcd, np, status_y)
 
     # Poll loop
     update_offset = None
