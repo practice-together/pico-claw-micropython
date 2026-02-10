@@ -1,0 +1,1 @@
+# skills/ — import all skill modules to trigger @skill decorator registration
